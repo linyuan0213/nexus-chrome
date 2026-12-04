@@ -80,6 +80,7 @@ def cleanup_user_data_dir(
     max_age_seconds: Optional[int] = None,
     aggressive: bool = False,
     extra_items: Optional[Iterable[str]] = None,
+    keep_site_data: bool = True,
 ) -> dict[str, int]:
     """清理 Chrome 用户数据目录中的缓存与 metrics 文件。
 
@@ -116,6 +117,15 @@ def cleanup_user_data_dir(
             if not target.exists():
                 continue
             if keep_cookies and target.name in {"Cookies", "Cookies-journal"}:
+                continue
+            if keep_site_data and target.name in {
+                "Local Storage",
+                "Session Storage",
+                "IndexedDB",
+                "Service Worker",
+                "WebStorage",
+                "Storage",
+            }:
                 continue
             if max_age_seconds and not _is_older_than(target, max_age_seconds):
                 continue

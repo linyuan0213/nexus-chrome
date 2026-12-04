@@ -41,6 +41,12 @@ class SessionBase:
     _active_tab_name: Optional[str]
     _tab_counter: int
     _last_used_at: float
+    _created_at: float
+    _created_wall: float
+    _last_used_wall: float
+    _active_ops: int
+    _active_op_since: Optional[float]
+    _orphan_targets: set[str]
     _lock: Any
     _tab_locks: Dict[str, Any]
     _challenge_locks: Dict[str, Any]
@@ -58,8 +64,9 @@ class SessionBase:
         return self._last_used_at
 
     def touch(self) -> None:
-        """更新会话最后使用时间。"""
+        """更新会话最后使用时间（同时记录墙钟时间，供持久化判龄）。"""
         self._last_used_at = time.monotonic()
+        self._last_used_wall = time.time()
 
     # ---------- 标签页原语 ----------
 
@@ -225,18 +232,63 @@ class SessionBase:
         return tab
 
     def _close_tab_handle(self, name: str, tab: ChromiumTab) -> None:
-        """关闭标签页；常规关闭失败时用 CDP 兜底，两者都失败才抛错."""
+        """关闭标签页；常规关闭 → 浏览器 CDP → 驱动层 CDP 逐级兜底。
+
+        DrissionPage 在 frame detached / messenger 已停止时会抛 TypeError 或
+        PageDisconnectedError，此时 tab 级 CDP（依赖该 tab 的 session）同样不可用，
+        必须降级到浏览器驱动连接（不绑定 tab session）才能真正关掉标签页。
+        """
         try:
             tab.close()
             return
         except Exception:
             logger.warning(f"[Session:{self.id}] 常规关闭标签页 {name} 失败，尝试 CDP 关闭")
-        try:
-            target_id = getattr(tab, "tab_id", None) or tab._target_id
-            browser_any: Any = self._browser
-            browser_any._run_cdp("Target.CloseTarget", {"targetId": target_id})
-        except Exception as e:
-            raise RuntimeError(f"标签页 {name} 关闭失败: {e}") from e
+
+        target_id = getattr(tab, "tab_id", None) or getattr(tab, "_target_id", None)
+        browser_any: Any = self._browser
+        if target_id:
+            try:
+                browser_any._run_cdp("Target.CloseTarget", {"targetId": target_id})
+                return
+            except Exception as e:
+                logger.warning(f"[Session:{self.id}] 浏览器 CDP 关闭标签页 {name} 失败: {e}")
+
+        driver = getattr(browser_any, "_driver", None)
+        if driver is not None and target_id:
+            try:
+                driver.run("Target.closeTarget", targetId=target_id)
+                return
+            except Exception as e:
+                orphans = getattr(self, "_orphan_targets", None)
+                if orphans is not None:
+                    orphans.add(str(target_id))
+                raise RuntimeError(f"标签页 {name} 关闭失败: {e}") from e
+        orphans = getattr(self, "_orphan_targets", None)
+        if orphans is not None and target_id:
+            orphans.add(str(target_id))
+        raise RuntimeError(f"标签页 {name} 关闭失败: 无可用关闭通道")
+
+    def _sweep_orphan_tabs(self) -> int:
+        """重试关闭此前关闭失败、已被移出注册表的标签（按 targetId）."""
+        orphans = getattr(self, "_orphan_targets", None)
+        if not orphans:
+            return 0
+        driver = getattr(self._browser, "_driver", None)
+        closed = 0
+        for target_id in list(orphans):
+            try:
+                if driver is not None:
+                    driver.run("Target.closeTarget", targetId=target_id)
+                else:
+                    self._browser._run_cdp("Target.CloseTarget", {"targetId": target_id})  # type: ignore[union-attr]
+                closed += 1
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[Session:{self.id}] 重试关闭孤儿标签 {target_id} 失败: {e}")
+            finally:
+                orphans.discard(target_id)
+        if closed:
+            logger.info(f"[Session:{self.id}] 清理 {closed} 个关闭失败的孤儿标签")
+        return closed
 
     def close_tab(self, tab_name: str) -> None:
         with self._lock:
@@ -248,14 +300,19 @@ class SessionBase:
             with self._lock:
                 if self._tabs.get(tab_name) is not tab:
                     raise ValueError(f"标签页 '{tab_name}' 未找到")
-            # 成功关闭后才移除句柄；失败时保留，调用方可重试或由 session 清理。
-            self._close_tab_handle(tab_name, tab)
-            with self._lock:
-                if self._tabs.get(tab_name) is tab:
-                    self._tabs.pop(tab_name, None)
-                    self._tab_locks.pop(tab_name, None)
-                    if self._active_tab_name == tab_name:
-                        self._active_tab_name = next(reversed(self._tabs), None)
+            try:
+                self._close_tab_handle(tab_name, tab)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[Session:{self.id}] 标签页 {tab_name} 关闭失败，强制移除句柄: {exc}")
+            finally:
+                # 即使 DrissionPage frame/messenger 已 detach，也必须移除注册表，
+                # 否则该 tab 永远不会被再次清理，形成浏览器进程泄漏。
+                with self._lock:
+                    if self._tabs.get(tab_name) is tab:
+                        self._tabs.pop(tab_name, None)
+                        self._tab_locks.pop(tab_name, None)
+                        if self._active_tab_name == tab_name:
+                            self._active_tab_name = next(reversed(self._tabs), None)
 
     def close_all_tabs(self) -> None:
         # 不能持有 session 锁等待 tab 锁：导航线程可能持有 tab 锁后需要

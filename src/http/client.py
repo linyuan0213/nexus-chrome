@@ -1,4 +1,4 @@
-"""HTTP 客户端 — 基于 httpx2，与 Session 的 CookieStore 双向同步 Cookie。"""
+"""HTTP 客户端 — 基于 curl_cffi，与 Session 的 CookieStore 双向同步 Cookie。"""
 
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -7,7 +7,7 @@ from time import time
 from typing import Any, Dict, List, Optional, cast
 from urllib.parse import urlparse
 
-import httpx2
+from curl_cffi import requests as curl_requests
 from loguru import logger
 
 from src.utils.cookie_header import merge_cookie_header
@@ -42,18 +42,17 @@ class HttpClient:
             timeout = self.base_timeout
 
         try:
-            with httpx2.Client(
-                timeout=timeout,
-                follow_redirects=follow_redirects,
-                max_redirects=self.max_redirects,
-                proxy=self.proxy,
-            ) as client:
+            proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
+            with cast(Any, curl_requests.Session(impersonate="chrome")) as client:
                 response = client.request(
-                    method=method,
+                    method=cast(Any, method),
                     url=url,
                     headers=merged_headers,
-                    content=data if isinstance(data, (str, bytes)) else None,
+                    data=data if isinstance(data, (str, bytes)) else None,
                     json=cast(Dict[str, Any], data) if isinstance(data, dict) else None,
+                    timeout=timeout,
+                    allow_redirects=follow_redirects,
+                    proxies=cast(Any, proxies),
                 )
                 self._update_cookie_store(response, url, cookie_store)
                 return {
@@ -75,7 +74,7 @@ class HttpClient:
             }
 
     @staticmethod
-    def _update_cookie_store(response: httpx2.Response, url: str, cookie_store: Any) -> None:
+    def _update_cookie_store(response: Any, url: str, cookie_store: Any) -> None:
         """把响应中的 Set-Cookie 写回 CookieStore。"""
         if cookie_store is None:
             return

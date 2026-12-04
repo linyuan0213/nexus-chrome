@@ -26,10 +26,9 @@ class FingerprintManager:
 
     def __init__(self, profile_name: Optional[str] = None):
         name = profile_name or DEFAULT_FINGERPRINT_PROFILE
-        if name not in self.PROFILES:
-            raise ValueError(f"未知指纹 profile: {name}，可用: {list(self.PROFILES.keys())}")
-        self.profile_name = name
-        self._config = self.PROFILES[name]
+        # 旧 profile 名仅兼容存量调用，实际统一使用节点原生浏览器。
+        self.profile_name = str(name)
+        self._config = self.PROFILES.get(name, self.PROFILES["native"])
 
     @property
     def config(self) -> Dict[str, Any]:

@@ -18,7 +18,7 @@ class TestCreateSessionRequest:
     def test_valid_minimal(self):
         req = CreateSessionRequest(session_id="test")  # type: ignore[call-arg]
         assert req.session_id == "test"
-        assert req.fingerprint_profile == "stealth"
+        assert req.fingerprint_profile == "native"
 
     def test_valid_full(self):
         req = CreateSessionRequest(

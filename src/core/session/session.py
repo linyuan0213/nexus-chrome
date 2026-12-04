@@ -11,7 +11,7 @@ from loguru import logger
 
 from src.challenge.cloudflare import CloudflareResolver
 from src.challenge.resolver import ChallengeOrchestrator
-from src.config.settings import CHALLENGE_TIMEOUT
+from src.config.settings import CHALLENGE_TIMEOUT, MAX_TABS_PER_SESSION
 from src.core.cookie_store import CookieStore
 from src.core.fingerprint import FingerprintManager
 from src.core.session.tabs import TabMixin
@@ -51,20 +51,36 @@ class Session(TabMixin):
         self._challenge_locks: Dict[str, Any] = {}
         self._challenge_generations: Dict[str, int] = {}
         self._challenge_failed: set[str] = set()
+        # 关闭失败（messenger/frame 异常）的 targetId，会话销毁时再兜底关闭一次
+        self._orphan_targets: set[str] = set()
         self._verified_at: Dict[str, float] = {}
         self._probing_domains: set[str] = set()
         self._probe_conditions: Dict[str, Any] = {}
         self._parallel_gates: Dict[str, Any] = {}
         self._closed = False
         self._active_ops = 0
+        # 最早一个仍在执行的操作起始时刻（monotonic），用于识别卡死操作
+        self._active_op_since: Optional[float] = None
         self.instance_key: Optional[str] = None
         self._active_tab_name: Optional[str] = None
         self._tab_counter = 0
         self._last_used_at = time.monotonic()
+        self._created_at = self._last_used_at
+        # 墙钟时间：持久化后供下次进程判断会话年龄
+        self._created_wall = time.time()
+        self._last_used_wall = self._created_wall
         logger.info(
             f"[Session:{self.id}] 已创建 "
             f"(fingerprint={fingerprint.profile_name}, fp_profile={fp_profile_id or 'default'})"
         )
+
+    @property
+    def created_at(self) -> float:
+        return self._created_at
+
+    @property
+    def last_used_at(self) -> float:
+        return self._last_used_at
 
     @property
     def is_active(self) -> bool:
@@ -76,13 +92,39 @@ class Session(TabMixin):
         with self._lock:
             if self._closed:
                 raise RuntimeError(f"[Session:{self.id}] 会话已关闭")
+            if self._active_ops == 0:
+                self._active_op_since = time.monotonic()
             self._active_ops += 1
             self.touch()
 
     def end_operation(self) -> None:
         with self._lock:
             self._active_ops = max(0, self._active_ops - 1)
+            if self._active_ops == 0:
+                self._active_op_since = None
             self.touch()
+
+    def release_stale_operations(self, max_seconds: float) -> bool:
+        """回收卡死操作：超过 max_seconds 仍未结束视为泄漏，active_ops 归零。
+
+        异常/断连时工作线程可能永不返回（DrissionPage detached frame、
+        _stop_messenger TypeError 等），finally 里的 end_operation 也就永远不执行；
+        不回收会让会话被判定为“一直活跃”，既不能按空闲清理，也无法重新承载新操作。
+        """
+        if max_seconds <= 0:
+            return False
+        with self._lock:
+            since = self._active_op_since
+            if self._active_ops <= 0 or since is None:
+                return False
+            elapsed = time.monotonic() - since
+            if elapsed <= max_seconds:
+                return False
+            leaked = self._active_ops
+            self._active_ops = 0
+            self._active_op_since = None
+            logger.warning(f"[Session:{self.id}] 回收 {leaked} 个卡死操作（已运行 {elapsed:.0f}s），active_ops 归零")
+            return True
 
     def _create_tab_handle(self, tab_name: Optional[str] = None) -> tuple[str, ChromiumTab]:
         """只创建并注册空标签页；导航在锁外由 _load_tab 完成."""
@@ -92,6 +134,19 @@ class Session(TabMixin):
             name = tab_name or self._auto_tab_name()
             if name in self._tabs:
                 raise ValueError(f"标签页 '{name}' 已存在")
+            if len(self._tabs) >= MAX_TABS_PER_SESSION:
+                candidates = [key for key in self._tabs if key != self._active_tab_name]
+                if not candidates:
+                    raise RuntimeError(f"[Session:{self.id}] 标签页数量达到上限 {MAX_TABS_PER_SESSION}")
+                victim = candidates[0]
+                old_tab = self._tabs.pop(victim)
+                self._tab_locks.pop(victim, None)
+                try:
+                    self._close_tab_handle(victim, old_tab)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[Session:{self.id}] 关闭超额标签页 {victim} 失败: {exc}")
+                if self._active_tab_name == victim:
+                    self._active_tab_name = next(reversed(self._tabs), None)
 
             tab = self._make_tab()
             try:
@@ -100,7 +155,10 @@ class Session(TabMixin):
                 self._apply_ua_metadata(tab)  # type: ignore[union-attr]
                 self._apply_user_agent(tab)
             except Exception:
-                self._close_tab_handle(name, tab)
+                try:
+                    self._close_tab_handle(name, tab)
+                except Exception as close_exc:  # noqa: BLE001 - 不能掩盖原始创建错误
+                    logger.warning(f"[Session:{self.id}] 关闭初始化失败的标签页 {name} 失败: {close_exc}")
                 raise
 
             self._tabs[name] = tab
@@ -323,6 +381,20 @@ class Session(TabMixin):
                     except Exception:
                         logger.warning(f"[Session:{self.id}] 清理异常导航标签页 {created_name} 失败")
                 raise
+
+            # 导航期间会话可能被清理线程删除：此时注册表已清空（close_all_tabs），
+            # 本次新建的 tab 不会回到注册表，必须立即关闭，否则成为浏览器孤儿标签。
+            with self._lock:
+                session_closed = self._closed
+            if session_closed:
+                try:
+                    self._close_tab_handle(op_name, op_tab)
+                except Exception as close_exc:  # noqa: BLE001
+                    logger.warning(f"[Session:{self.id}] 关闭已删除会话的标签页 {op_name} 失败: {close_exc}")
+                with self._lock:
+                    self._tabs.pop(op_name, None)
+                    self._tab_locks.pop(op_name, None)
+                raise RuntimeError(f"[Session:{self.id}] 会话已关闭")
 
             old_tab: Optional[ChromiumTab] = None
             old_lock: Any = None
@@ -594,18 +666,25 @@ class Session(TabMixin):
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
             proxy_context = self._proxy_context
             self._proxy_context = None
         self.close_all_tabs()
+        self._sweep_orphan_tabs()
+        with self._lock:
+            # 双保险：个别 tab 关闭失败时仍要清空注册表，避免句柄残留。
+            self._tabs.clear()
+            self._tab_locks.clear()
+            self._active_tab_name = None
+            self._active_ops = 0
+            self._active_op_since = None
         if proxy_context is not None:
             try:
                 proxy_context.close()  # type: ignore[union-attr]
             except Exception as e:
                 logger.debug(f"[Session:{self.id}] 关闭代理上下文失败(可忽略): {e}")
-        with self._lock:
-            self._active_tab_name = None
-            self._tab_locks.clear()
         self.cookie_store.clear()
         logger.info(f"[Session:{self.id}] 已关闭")
 
@@ -628,4 +707,7 @@ class Session(TabMixin):
                 "active_tab": self._active_tab_name,
                 "cookie_domains": self.cookie_store.list_domains(),
                 "active_ops": self._active_ops,
+                # 墙钟时间戳：进程重启后据此判断会话是否超过 max age
+                "created_at_ts": self._created_wall,
+                "last_used_at_ts": self._last_used_wall,
             }
