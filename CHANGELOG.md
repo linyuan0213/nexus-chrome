@@ -2,6 +2,19 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v3.5.0] - 2026-12-04
+
+### 新增
+
+- 浏览器指纹画像 API 与会话级指纹隔离。
+- 活跃操作租约、会话容量与清理策略增强。
+
+### 修复
+
+- Cookie 按 domain/path/expiry 同步，避免旧值覆盖。
+- 并发创建/关闭会话的锁与引用回收。
+- HTTP 客户端统一使用 curl_cffi，并同步 CookieStore。
+
 ## [v3.4.15] - 2026-11-15
 
 ### 修复

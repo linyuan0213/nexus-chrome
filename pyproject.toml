@@ -1,6 +1,6 @@
 [project]
 name = "nexus-chrome"
-version = "3.4.15"
+version = "3.5.0"
 description = "Nexus Chrome Service - Browser automation service for Nexus Media"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -9,6 +9,7 @@ dependencies = [
     "fake-useragent>=2.2.0",
     "fastapi>=0.122.0",
     "httpx2>=2.9.1",
+    "curl_cffi>=0.7.0",
     "loguru>=0.7.3",
     "pydantic>=2.13,<2.14",
     "pyquery>=2.0.1",
