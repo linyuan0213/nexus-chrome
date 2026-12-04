@@ -21,6 +21,7 @@ from src.config.settings import (
     CLEANUP_ENABLED,
     CLEANUP_INTERVAL,
     CLEANUP_KEEP_COOKIES,
+    CLEANUP_KEEP_SITE_DATA,
     CLEANUP_MAX_SIZE_GB,
     SESSION_CLEANUP_INTERVAL,
     USER_DATA_PATH,
@@ -50,7 +51,9 @@ async def _profile_cleanup_loop():
     while True:
         await asyncio.sleep(CLEANUP_INTERVAL)
         try:
-            result = await asyncio.to_thread(cleanup_user_data_dir, USER_DATA_PATH, CLEANUP_KEEP_COOKIES)
+            result = await asyncio.to_thread(
+                cleanup_user_data_dir, USER_DATA_PATH, CLEANUP_KEEP_COOKIES, keep_site_data=CLEANUP_KEEP_SITE_DATA
+            )
             if result["removed"]:
                 logger.info(
                     f"用户数据目录清理完成: 删除 {result['removed']} 项, "
@@ -60,7 +63,11 @@ async def _profile_cleanup_loop():
             if CLEANUP_MAX_SIZE_GB > 0 and total_size > CLEANUP_MAX_SIZE_GB * 1024**3:
                 logger.warning(f"用户数据目录仍超过 {CLEANUP_MAX_SIZE_GB} GB, 执行深度清理")
                 deep = await asyncio.to_thread(
-                    cleanup_user_data_dir, USER_DATA_PATH, CLEANUP_KEEP_COOKIES, aggressive=True
+                    cleanup_user_data_dir,
+                    USER_DATA_PATH,
+                    CLEANUP_KEEP_COOKIES,
+                    aggressive=True,
+                    keep_site_data=CLEANUP_KEEP_SITE_DATA,
                 )
                 logger.info(f"深度清理完成: 删除 {deep['removed']} 项, 释放 {deep['bytes_freed'] / 1024 / 1024:.2f} MB")
         except Exception as e:
@@ -70,13 +77,22 @@ async def _profile_cleanup_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await browser_manager.start_monitoring()
+    # 启动即裁剪超过 max age 的遗留会话记录，避免 sessions.json 长期累积上个进程的僵尸条目
+    try:
+        pruned = await asyncio.to_thread(get_session_manager().delete_expired)
+        if pruned:
+            logger.info(f"启动清理 {pruned} 条过期会话/遗留记录")
+    except Exception as e:
+        logger.warning(f"启动清理过期会话失败: {e}")
     session_cleanup_task = asyncio.create_task(_session_cleanup_loop())
     profile_cleanup_task = None
 
     if CLEANUP_ENABLED:
         # 启动前清理一次，避免容器重启后旧数据继承导致暴涨
         try:
-            result = await asyncio.to_thread(cleanup_user_data_dir, USER_DATA_PATH, CLEANUP_KEEP_COOKIES)
+            result = await asyncio.to_thread(
+                cleanup_user_data_dir, USER_DATA_PATH, CLEANUP_KEEP_COOKIES, keep_site_data=CLEANUP_KEEP_SITE_DATA
+            )
             if result["removed"]:
                 logger.info(
                     f"启动前用户数据清理: 删除 {result['removed']} 项, "
@@ -130,7 +146,7 @@ AUTH_EXEMPT_PREFIXES = (
     "/docs",
     "/openapi.json",
 )
-AUTH_EXEMPT_EXACT = ("/", "/status")  # 健康检查
+AUTH_EXEMPT_EXACT = ("/", "/status", "/api/capabilities")  # 健康检查
 
 
 def _auth_exempt(path: str) -> bool:

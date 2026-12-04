@@ -1,11 +1,13 @@
 """Session 模块单元测试 — 使用 mock 浏览器，无需真实 Chrome。"""
 
 import threading
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src.config.settings import MAX_TABS_PER_SESSION
 from src.core.fingerprint import FingerprintManager
 from src.core.session import Session, SessionManager
 
@@ -423,18 +425,106 @@ class TestSessionClose:
         mock_tab.close.assert_called_once()
         assert session._active_tab_name is None
 
-    def test_close_tab_failure_keeps_handle_for_retry(self, mock_browser, mock_tab):
-        mock_tab.close.side_effect = RuntimeError("close failed")
+    def test_close_tab_failure_still_removes_handle(self, mock_browser, mock_tab):
+        """关闭全链路失败时仍必须移除注册表，否则 tab 永远不会再被清理。"""
+        mock_tab.close.side_effect = TypeError("_stop_messenger() takes 1 positional argument")
         mock_browser._run_cdp.side_effect = RuntimeError("cdp failed")
+        mock_browser._driver.run.side_effect = RuntimeError("driver failed")
         session = Session("s1", mock_browser, FingerprintManager("stealth"))
         session._tabs["tab_1"] = mock_tab
         session._active_tab_name = "tab_1"
+        session._tab_locks["tab_1"] = threading.RLock()
 
-        with pytest.raises(RuntimeError):
-            session.close_tab("tab_1")
+        # close_tab 记录告警但不抛错，且句柄必须被移除
+        session.close_tab("tab_1")
 
-        assert "tab_1" in session._tabs
-        assert session._active_tab_name == "tab_1"
+        assert "tab_1" not in session._tabs
+        assert "tab_1" not in session._tab_locks
+        assert session._active_tab_name is None
+
+    def test_close_tab_falls_back_to_driver_level_cdp(self, mock_browser, mock_tab):
+        """tab 级 CDP 依赖已 detach 的 session 时，降级到浏览器驱动连接关闭。"""
+        mock_tab.close.side_effect = TypeError("_stop_messenger")
+        mock_browser._run_cdp.side_effect = RuntimeError("session detached")
+        mock_browser._driver.run = MagicMock(return_value={})
+        mock_tab.tab_id = "TARGET-1"
+        session = Session("s1", mock_browser, FingerprintManager("stealth"))
+        session._tabs["tab_1"] = mock_tab
+
+        session.close_tab("tab_1")
+
+        mock_browser._driver.run.assert_called_once_with("Target.closeTarget", targetId="TARGET-1")
+        assert "tab_1" not in session._tabs
+
+
+class TestSessionOperationLeak:
+    def test_release_stale_operations_resets_counter(self):
+        session = Session("s1", MagicMock(), FingerprintManager("native"))
+        session.begin_operation()
+        session._active_op_since = time.monotonic() - 100
+        assert session.release_stale_operations(10) is True
+        assert session.is_active is False
+
+    def test_recent_operation_not_reclaimed(self):
+        session = Session("s1", MagicMock(), FingerprintManager("native"))
+        session.begin_operation()
+        assert session.release_stale_operations(10) is False
+        assert session.is_active is True
+        session.end_operation()
+        assert session.is_active is False
+
+    def test_close_resets_leaked_operations(self):
+        session = Session("s1", MagicMock(), FingerprintManager("native"))
+        session.begin_operation()
+        session.close()
+        assert session._active_ops == 0
+        assert session._tabs == {}
+
+    def test_navigate_after_session_close_does_not_orphan_tab(self, mock_browser, mock_tab):
+        """导航期间会话被清理时，新建 tab 必须关闭，不能留成浏览器孤儿。"""
+        mock_browser.new_tab.return_value = mock_tab
+        session = Session("s1", mock_browser, FingerprintManager("native"))
+
+        def _load_then_close(tab, url, **kwargs):
+            session._closed = True
+            return {"url": url, "html": "<html>ok</html>"}
+
+        session._load_tab = MagicMock(side_effect=_load_then_close)
+
+        with pytest.raises(RuntimeError, match="会话已关闭"):
+            session.navigate("https://example.com/after-close")
+
+        mock_tab.close.assert_called_once()
+        assert session._tabs == {}
+
+
+class TestSessionOrphanTabs:
+    def test_close_sweeps_tabs_whose_close_failed(self, mock_browser):
+        """关闭失败的 tab 句柄已移除，但会话销毁时必须按 targetId 再兜底关闭一次。"""
+        mock_browser._driver.run = MagicMock(return_value={})
+        session = Session("s1", mock_browser, FingerprintManager("native"))
+        session._orphan_targets.add("TARGET-9")
+
+        session.close()
+
+        mock_browser._driver.run.assert_any_call("Target.closeTarget", targetId="TARGET-9")
+        assert session._orphan_targets == set()
+
+
+class TestSessionTabBudget:
+    def test_tab_cap_evicts_and_closes_old_handle(self, mock_browser, mock_tab):
+        session = Session("s1", mock_browser, FingerprintManager("native"))
+        for idx in range(MAX_TABS_PER_SESSION):
+            session._tabs[f"tab_{idx}"] = MagicMock()
+        session._active_tab_name = f"tab_{MAX_TABS_PER_SESSION - 1}"
+        session._tab_counter = MAX_TABS_PER_SESSION - 1
+        mock_browser.new_tab.return_value = mock_tab
+
+        name, _tab = session._create_tab_handle()
+
+        assert name == f"tab_{MAX_TABS_PER_SESSION}"
+        assert len(session._tabs) == MAX_TABS_PER_SESSION
+        assert "tab_0" not in session._tabs
 
 
 class TestSessionManagerLimits:

@@ -135,15 +135,8 @@ DEFAULT_UA_BRAND = _CHROME_MAJOR
 # 仅作为 Chrome 启动参数预设选择器，不再包含任何 JS 注入。
 # ============================================================
 FINGERPRINT_PROFILES: Dict[str, Dict[str, Any]] = {
-    "default": {
-        "name": "基础参数",
-        "js_scripts": [CLICK_RANDOMIZE_JS],
-        "disable_webgl": False,
-        "browser_args": [],
-        "disable_features": [],
-    },
-    "stealth": {
-        "name": "标准参数（推荐）",
+    "native": {
+        "name": "节点原生 Chrome",
         "js_scripts": [CLICK_RANDOMIZE_JS],
         "disable_webgl": False,
         "browser_args": [
@@ -160,31 +153,6 @@ FINGERPRINT_PROFILES: Dict[str, Dict[str, Any]] = {
             "--metrics-recording-only",
             "--no-first-run",
             "--password-store=basic",
-        ],
-        "disable_features": [
-            "FlashDeprecationWarning",
-            "EnablePasswordsAccountStorage",
-        ],
-    },
-    "paranoid": {
-        "name": "禁用 WebGL",
-        "js_scripts": [CLICK_RANDOMIZE_JS],
-        "disable_webgl": True,
-        "browser_args": [
-            "--enable-features=NetworkService,NetworkServiceInProcess,LoadCryptoTokenExtension,PermuteTLSExtensions",
-            "--disable-features=FlashDeprecationWarning,EnablePasswordsAccountStorage",
-            "--disable-component-extensions-with-background-pages",
-            "--disable-background-networking",
-            "--disable-client-side-phishing-detection",
-            "--disable-default-apps",
-            "--disable-hang-monitor",
-            "--disable-popup-blocking",
-            "--disable-prompt-on-repost",
-            "--disable-sync",
-            "--metrics-recording-only",
-            "--no-first-run",
-            "--password-store=basic",
-            "--disable-webgl",
         ],
         "disable_features": [
             "FlashDeprecationWarning",
@@ -193,7 +161,7 @@ FINGERPRINT_PROFILES: Dict[str, Dict[str, Any]] = {
     },
 }
 
-DEFAULT_FINGERPRINT_PROFILE = "stealth"
+DEFAULT_FINGERPRINT_PROFILE = "native"
 
 # ============================================================
 # 应用设置
@@ -204,8 +172,13 @@ CHROME_PATH = os.getenv("CHROME_PATH", _DEFAULT_CHROME)
 HEADLESS_MODE = os.getenv("HEADLESS_MODE", "")
 REMOTE_CHROME_ADDRESS = os.getenv("REMOTE_CHROME_ADDRESS", "")  # 如 127.0.0.1:9222
 BROWSER_MONITOR_INTERVAL = 10
-MAX_SESSIONS = int(os.getenv("MAX_SESSIONS", "100"))
+MAX_SESSIONS = int(os.getenv("MAX_SESSIONS", "50"))
 SESSION_TTL = int(os.getenv("SESSION_TTL", "3600"))
+SESSION_MAX_AGE = int(os.getenv("SESSION_MAX_AGE", "1800"))
+# 单次会话操作最长存活时间：超过即视为线程卡死/回调丢失，回收 active_ops，
+# 避免脏计数让会话永久“活跃”而无法被清理。
+SESSION_OP_TIMEOUT = int(os.getenv("SESSION_OP_TIMEOUT", "900"))
+MAX_TABS_PER_SESSION = int(os.getenv("MAX_TABS_PER_SESSION", "16"))
 SESSION_CLEANUP_INTERVAL = int(os.getenv("SESSION_CLEANUP_INTERVAL", "300"))
 
 
@@ -256,6 +229,8 @@ CLEANUP_INTERVAL = int(os.getenv("CLEANUP_INTERVAL", "3600"))
 CLEANUP_MAX_SIZE_GB = float(os.getenv("CLEANUP_MAX_SIZE_GB", "2.0"))
 CLEANUP_MAX_AGE_SECONDS = int(os.getenv("CLEANUP_MAX_AGE_SECONDS", "0"))
 CLEANUP_KEEP_COOKIES = _parse_bool(os.getenv("CLEANUP_KEEP_COOKIES"), True)
+# 保留站点登录态所需的 localStorage/IndexedDB/Service Worker，避免每次重启重新登录/过盾
+CLEANUP_KEEP_SITE_DATA = _parse_bool(os.getenv("CLEANUP_KEEP_SITE_DATA"), True)
 
 # Chrome 渲染模式：auto=由 Chrome 自动选择(去掉软件渲染参数)；swiftshader=使用 SwiftShader 软件渲染
 CHROME_RENDER_MODE = os.getenv("CHROME_RENDER_MODE", "auto").strip().lower()

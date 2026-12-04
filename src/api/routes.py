@@ -1,6 +1,8 @@
 """API 路由 — Session 为操作单元。"""
 
 import asyncio
+from contextlib import contextmanager
+from typing import Any, Generator
 
 from fastapi import APIRouter, HTTPException, Query
 from loguru import logger
@@ -36,6 +38,20 @@ session_manager = None
 def _get_sm():
     """获取全局 SessionManager（服务层单例）。"""
     return get_session_manager()
+
+
+@contextmanager
+def _operation(session: Any) -> Generator[Any, None, None]:
+    """标记会话正在执行操作；无论成功、异常还是取消都必须释放计数。
+
+    active_ops 用于阻止 TTL/容量清理误删正在使用的会话；若异常路径漏释放，
+    会话会被永久判定为活跃而无法清理。
+    """
+    session.begin_operation()
+    try:
+        yield session
+    finally:
+        session.end_operation()
 
 
 @sessions_router.post("", response_model=ApiResponse)
@@ -95,8 +111,7 @@ async def navigate(session_id: str, request: NavigateRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        session.begin_operation()
-        try:
+        with _operation(session):
             result = await asyncio.to_thread(
                 session.navigate,
                 request.url,
@@ -106,8 +121,6 @@ async def navigate(session_id: str, request: NavigateRequest):
                 request.timeout,
                 request.local_storage,
             )
-        finally:
-            session.end_operation()
         return ApiResponse(code=0, message="ok", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -120,7 +133,8 @@ async def get_html(session_id: str, tab_name: str | None = Query(None)):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.get_html, tab_name)
+        with _operation(session):
+            result = await asyncio.to_thread(session.get_html, tab_name)
         return ApiResponse(code=0, message="ok", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -154,7 +168,8 @@ async def click(session_id: str, request: ClickRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        await asyncio.to_thread(session.click, request.selector, request.humanize)
+        with _operation(session):
+            await asyncio.to_thread(session.click, request.selector, request.humanize)
         return ApiResponse(code=0, message=f"已点击: {request.selector}", data=None)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -168,7 +183,10 @@ async def drag(session_id: str, request: DragRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        await asyncio.to_thread(session.drag, request.selector, request.offset_x, request.offset_y, request.duration)
+        with _operation(session):
+            await asyncio.to_thread(
+                session.drag, request.selector, request.offset_x, request.offset_y, request.duration
+            )
         return ApiResponse(
             code=0, message=f"已拖拽: {request.selector} (+{request.offset_x},{request.offset_y})", data=None
         )
@@ -183,7 +201,8 @@ async def input_text(session_id: str, request: InputRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        await asyncio.to_thread(session.input_text, request.selector, request.text)
+        with _operation(session):
+            await asyncio.to_thread(session.input_text, request.selector, request.text)
         return ApiResponse(code=0, message=f"已输入: {request.text}", data=None)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -197,7 +216,8 @@ async def solve_turnstile(session_id: str, timeout: int = Query(25)):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.solve_turnstile, timeout)
+        with _operation(session):
+            result = await asyncio.to_thread(session.solve_turnstile, timeout)
         return ApiResponse(code=0, message="ok", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -210,7 +230,8 @@ async def execute_js(session_id: str, request: ExecuteRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.execute, request.script, request.tab_name)
+        with _operation(session):
+            result = await asyncio.to_thread(session.execute, request.script, request.tab_name)
         return ApiResponse(code=0, message="ok", data={"result": result})
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -250,11 +271,8 @@ async def unified_request(session_id: str, request: RequestOperation):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        session.begin_operation()
-        try:
+        with _operation(session):
             result = await execute_request(session, **request.model_dump())
-        finally:
-            session.end_operation()
         return ApiResponse(code=0, message="ok", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -283,7 +301,8 @@ async def create_tab(session_id: str, request: CreateTabRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.create_tab, request.name, request.url)
+        with _operation(session):
+            result = await asyncio.to_thread(session.create_tab, request.name, request.url)
         return ApiResponse(code=0, message="标签页已创建", data=result)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -295,7 +314,8 @@ async def switch_tab(session_id: str, request: SwitchTabRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.switch_tab, request.name)
+        with _operation(session):
+            result = await asyncio.to_thread(session.switch_tab, request.name)
         return ApiResponse(code=0, message="已切换", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -307,7 +327,8 @@ async def close_tab(session_id: str, tab_name: str):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        await asyncio.to_thread(session.close_tab, tab_name)
+        with _operation(session):
+            await asyncio.to_thread(session.close_tab, tab_name)
         return ApiResponse(code=0, message=f"标签页 {tab_name} 已关闭", data=None)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -319,7 +340,8 @@ async def screenshot(session_id: str, request: ScreenshotRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.screenshot, request.tab_name, request.full_page)
+        with _operation(session):
+            result = await asyncio.to_thread(session.screenshot, request.tab_name, request.full_page)
         return ApiResponse(code=0, message="ok", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -333,7 +355,8 @@ async def download(session_id: str, request: DownloadRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.download, request.url, None, request.save_path, request.timeout)
+        with _operation(session):
+            result = await asyncio.to_thread(session.download, request.url, None, request.save_path, request.timeout)
         return ApiResponse(code=0, message="ok", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -347,7 +370,8 @@ async def detect_m3u8(session_id: str, request: M3u8Request):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.detect_m3u8, request.url, request.timeout)
+        with _operation(session):
+            result = await asyncio.to_thread(session.detect_m3u8, request.url, request.timeout)
         return ApiResponse(code=0, message="ok", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -364,7 +388,8 @@ async def set_proxy(session_id: str, request: SetProxyRequest):
     try:
         sm = _get_sm()
         session = sm.get(session_id)
-        result = await asyncio.to_thread(session.set_proxy, request.proxy)
+        with _operation(session):
+            result = await asyncio.to_thread(session.set_proxy, request.proxy)
         return ApiResponse(code=0, message="代理已切换", data=result)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))

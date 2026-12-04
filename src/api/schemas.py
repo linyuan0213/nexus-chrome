@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 class CreateSessionRequest(BaseModel):
     session_id: str = Field(..., description="会话唯一标识")
-    fingerprint_profile: str = Field("stealth", description="指纹配置: default / stealth / paranoid")
+    fingerprint_profile: str = Field("native", description="指纹配置: default / stealth / paranoid")
     user_agent: Optional[str] = Field(None, description="自定义 User-Agent")
     proxy: Optional[str] = Field(None, description="代理地址，如 http://user:pass@host:port")
     fp_profile_id: Optional[str] = Field(None, description="指纹画像 ID（配置中心，启用 FP_* 环境变量）")

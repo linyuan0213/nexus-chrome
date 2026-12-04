@@ -40,7 +40,11 @@ class TabMixin(MediaMixin):
                 except Exception:
                     logger.warning(f"[Session:{self.id}] 清理创建失败的标签页 {tab_name} 也失败")
                 raise
-            return {"name": tab_name, "url": str(tab.url or "")}
+            try:
+                tab_url = str(tab.url or "")
+            except Exception:  # noqa: BLE001 - detached frame 读取失败不应掩盖导航成功
+                tab_url = ""
+            return {"name": tab_name, "url": tab_url}
 
     def switch_tab(self, tab_name: str) -> Dict[str, Any]:
         """切换活动标签页。"""
@@ -48,7 +52,11 @@ class TabMixin(MediaMixin):
             if tab_name not in self._tabs:
                 raise ValueError(f"标签页 '{tab_name}' 未找到")
             self._active_tab_name = tab_name
-            return {"active": tab_name, "url": self._tabs[tab_name].url}  # type: ignore[union-attr]
+            try:
+                tab_url = str(self._tabs[tab_name].url or "")  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                tab_url = ""
+            return {"active": tab_name, "url": tab_url}
 
     def screenshot(self, tab_name: Optional[str] = None, full_page: bool = False) -> Dict[str, Any]:
         """对指定（或活动）标签页截图，返回 base64 PNG。

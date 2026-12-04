@@ -5,12 +5,17 @@
 否则开放（默认内网使用）。
 """
 
+import hashlib
+import json
 import os
-from typing import Optional
+import platform
+import subprocess
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
 from src.api.schemas import ApiResponse
+from src.config.settings import CHROME_PATH, CHROME_RENDER_MODE
 from src.core.auth import auth_service
 from src.fp.profile import FpProfile, RolloutRule
 from src.fp.signing import sign_payload
@@ -21,6 +26,69 @@ fp_router = APIRouter(prefix="/api", tags=["fingerprint"])
 
 _FP_ADMIN_TOKEN: Optional[str] = os.getenv("FP_ADMIN_TOKEN") or None
 _FP_NODE_TOKEN: Optional[str] = os.getenv("FP_NODE_TOKEN") or None
+
+
+def _chrome_version() -> str:
+    try:
+        out = subprocess.run([CHROME_PATH, "--version"], capture_output=True, text=True, timeout=5, check=False)
+        return (out.stdout or "").strip().split()[-1] if out.stdout else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def node_capabilities() -> dict[str, Any]:
+    caps = {
+        "platform": platform.system().lower(),
+        "arch": platform.machine().lower(),
+        "chrome_version": _chrome_version(),
+        "render_mode": CHROME_RENDER_MODE,
+        "gpu_present": os.path.exists("/dev/dri"),
+        "supports_js_simulation": True,
+        "supports_rendering_simulation": False,
+    }
+    raw = json.dumps(caps, sort_keys=True)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    major = str(caps["chrome_version"]).split(".", 1)[0] if caps["chrome_version"] != "unknown" else "0"
+    profile_id = f"node-{caps['platform']}-{caps['arch']}-{major}-{digest}"
+    if not store.get_profile(profile_id):
+        platform_name = caps["platform"]
+        ua = (
+            f"Mozilla/5.0 ({'Windows NT 10.0; Win64; x64' if platform_name == 'windows' else 'X11; Linux x86_64'}) "
+            f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        )
+        store.create_or_update(
+            {
+                "profile_id": profile_id,
+                "name": f"Node baseline {platform_name} {caps['chrome_version']}",
+                "enabled": True,
+                "rollout": {"percent": 100, "nodes": []},
+                "fingerprint": {
+                    "ua": ua,
+                    "ua_full_version": caps["chrome_version"],
+                    "ua_brand_version": major,
+                    "platform": "Linux x86_64" if platform_name == "linux" else platform_name,
+                    "cores": 8,
+                    "memory": 16.0,
+                    "screen_width": 1920,
+                    "screen_height": 1080,
+                    "screen_color_depth": 24,
+                    "languages": ["zh-CN", "en", "zh", "ja"],
+                    "webgl_vendor": "",
+                    "webgl_renderer": "",
+                    "webgl_params": {},
+                    "webgl_viewport_dims": [],
+                    "uad_platform": "Linux" if platform_name == "linux" else platform_name,
+                    "uad_platform_version": "",
+                    "uad_arch": "x86",
+                    "uad_model": "",
+                    "touch_points": 0,
+                    "timezone": "Asia/Shanghai",
+                },
+            },
+            operator="node-capability",
+        )
+    caps["native_profile_id"] = profile_id
+    return caps
 
 
 def is_fp_credential(token: str) -> bool:
@@ -94,6 +162,12 @@ async def get_versions(profile_id: str):
             "versions": rows,
         },
     )
+
+
+@fp_router.get("/capabilities", response_model=ApiResponse)
+async def capabilities():
+    """返回当前 Chrome 节点真实能力，供 nexus-media 指纹策略校验."""
+    return ApiResponse(code=0, message="ok", data=node_capabilities())
 
 
 @fp_router.post("/profiles", response_model=ApiResponse, dependencies=[Depends(require_admin)])
