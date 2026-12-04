@@ -1,22 +1,20 @@
 """FingerprintManager 单元测试。"""
 
-import pytest
-
 from src.core.fingerprint import FingerprintManager
 
 
 class TestFingerprintManager:
-    def test_default_profile_is_stealth(self):
+    def test_default_profile_is_native(self):
         fm = FingerprintManager()
-        assert fm.profile_name == "stealth"
+        assert fm.profile_name == "native"
 
     def test_explicit_profile(self):
         fm = FingerprintManager("default")
         assert fm.profile_name == "default"
 
-    def test_unknown_profile_raises(self):
-        with pytest.raises(ValueError, match="未知指纹 profile"):
-            FingerprintManager("nonexistent")
+    def test_unknown_profile_falls_back_to_native(self):
+        fm = FingerprintManager("nonexistent")
+        assert fm.config["name"] == "节点原生 Chrome"
 
     def test_get_init_js_default(self):
         fm = FingerprintManager("default")
@@ -33,18 +31,15 @@ class TestFingerprintManager:
 
     def test_get_browser_args_default(self):
         fm = FingerprintManager("default")
-        assert fm.get_browser_args() == []
+        assert "--disable-background-networking" in fm.get_browser_args()
 
-    def test_get_browser_args_paranoid(self):
+    def test_get_browser_args_paranoid_alias(self):
         fm = FingerprintManager("paranoid")
-        args = fm.get_browser_args()
-        assert "--disable-webgl" in args
+        assert "--disable-webgl" not in fm.get_browser_args()
 
     def test_list_profiles(self):
         profiles = FingerprintManager.list_profiles()
-        assert "default" in profiles
-        assert "stealth" in profiles
-        assert "paranoid" in profiles
+        assert profiles == ["native"]
 
     def test_register_custom_profile(self):
         FingerprintManager.register_profile(
@@ -63,5 +58,4 @@ class TestFingerprintManager:
     def test_config_property(self):
         fm = FingerprintManager("stealth")
         config = fm.config
-        # JS 指纹伪装已移除，stealth 仅作为启动参数预设
-        assert config["name"] == "标准参数（推荐）"
+        assert config["name"] == "节点原生 Chrome"
